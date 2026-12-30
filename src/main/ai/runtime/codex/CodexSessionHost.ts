@@ -24,27 +24,37 @@ import {
 import { agentSessionMessageService } from '@data/services/AgentSessionMessageService'
 import { agentTaskRunService } from '@data/services/AgentTaskRunService'
 import { TASK_RUN_RESULT_JSON_SCHEMA } from '@main/ai/agents/taskRunResult'
+import { CHERRY_GATEWAY_SERVER_NAME } from '@main/ai/mcp/gateway/types'
+import type { AttachedLocalSkillDescriptor } from '@main/ai/mcp/servers/localAgentSkillsServer'
 import { projectBuiltinToolCall } from '@main/utils/builtinToolAdapter'
 import type { AgentSessionBackgroundTask } from '@shared/ai/agentSessionBackgroundTasks'
 import type { AgentGoalStatus } from '@shared/ai/agentSessionGoal'
-import type { LocalAgentSessionInfo } from '@shared/ai/localAgent'
+import type { LocalAgentRuntime, LocalAgentSessionInfo } from '@shared/ai/localAgent'
 import { LocalAgentTurnUsageSchema } from '@shared/ai/localAgentUsage'
 import { NativeQuestionReplySchema } from '@shared/ai/nativeInteraction'
 import { buildCherryProviderMetadata, type AgentTaskEventPartData } from '@shared/data/types/uiParts'
 import { clampSurrogateBoundary } from '@shared/utils/text'
 
-import { acquireLocalAgentBrowserLease, LOCAL_AGENT_AUTOMATION_SERVER_NAME } from '../../mcp/localAgentBrowserBridge'
-import type { LocalAgentBrowserLease } from '../../mcp/LocalAgentMcpBridgeService'
+import type { LocalAgentProfileSignatures, LocalLaunchTarget } from '../../agentSession/localContext'
 import { CODEX_PROVIDER } from '../cli/launchBinding'
 import { desktopRuntimePool } from '../desktopRuntimePool'
 import { LocalAgentSessionRestoreError } from '../LocalAgentSessionRestoreError'
 import { LocalConnection, type LocalSource } from '../LocalConnection'
 import { localContent } from '../localContent'
+import { isHostBrowserControlAllowed, isHostBrowserControlReadOnly } from '../LocalSessionCapabilityHost'
 import type { AgentRuntimeUserInput, AgentRuntimeInput, AgentRuntimeConnectInput, RuntimeSlashCommand } from '../types'
 import { resolveCodexLaunch } from './codexLaunch'
 import { codexProcessHost } from './processHost'
 
-const browserTokenEnv = 'CHERRY_BROWSER_MCP_TOKEN'
+const gatewayTokenEnv = 'CHERRY_MCP_GATEWAY_TOKEN'
+
+export interface CodexConnectionOptions {
+  systemPrompt?: string | { mode: 'append' | 'override'; text: string }
+  knowledgeBaseIds?: readonly string[]
+  attachedSkills?: readonly AttachedLocalSkillDescriptor[]
+  useSkillBridge?: boolean
+  profileSignatures?: LocalAgentProfileSignatures
+}
 
 type CodexToolState = {
   name: string
@@ -196,29 +206,43 @@ export class CodexSessionHost extends LocalConnection {
   private planPart?: number
   private releasePool?: () => Promise<void>
   private session?: CodexSession
-  private browser?: LocalAgentBrowserLease
   private modelBinding?: { dispose(): Promise<void> }
+  private readonly options: CodexConnectionOptions
+
+  constructor(
+    sessionId: string,
+    agentId: string,
+    config: LocalAgentRuntime,
+    target: LocalLaunchTarget,
+    headless = false,
+    options: CodexConnectionOptions = {}
+  ) {
+    super(sessionId, agentId, config, target, headless, options.profileSignatures)
+    this.options = options
+    this.capabilityHost.configureSkills(options.attachedSkills, Boolean(options.useSkillBridge))
+  }
 
   override get localSessionInfo(): LocalAgentSessionInfo {
     return this.session?.info ?? super.localSessionInfo
   }
 
   private async launch(...[launch, options, host]: Parameters<typeof CodexSession.launch>) {
-    const browser = this.browser
-    const mcp = browser && {
-      name: LOCAL_AGENT_AUTOMATION_SERVER_NAME,
-      url: browser.url,
-      approvedTools: ['js', 'reset']
+    const gatewayLease = this.capabilityHost.lease
+    const approvedTools = gatewayLease ? await gatewayLease.listApprovedToolNames() : []
+    const mcp = gatewayLease && {
+      name: CHERRY_GATEWAY_SERVER_NAME,
+      url: gatewayLease.url,
+      approvedTools
     }
     if (this.headless || this.modelBinding || this.config.executableOverride || launch.executableOverride) {
-      if (!browser || !mcp) return CodexSession.launch(launch, options, host)
+      if (!gatewayLease || !mcp) return CodexSession.launch(launch, options, host)
       return CodexSession.launch(
-        { ...launch, env: { ...launch.env, [browserTokenEnv]: browser.token } },
-        { ...options, mcp: { ...mcp, tokenEnv: browserTokenEnv } },
+        { ...launch, env: { ...launch.env, [gatewayTokenEnv]: gatewayLease.token } },
+        { ...options, mcp: { ...mcp, tokenEnv: gatewayTokenEnv } },
         host
       )
     }
-    const threadMcp = browser && mcp ? { ...mcp, headers: browser.headers } : undefined
+    const threadMcp = gatewayLease && mcp ? { ...mcp, headers: { ...gatewayLease.headers } } : undefined
     const lease = await acquireCodex({ agentId: this.agentId, launch }, async (retire) => ({
       resource: {
         pool: CodexSession.launchPool(launch, { headless: false, placement: 'shared' }, codexProcessHost),
@@ -259,25 +283,28 @@ export class CodexSessionHost extends LocalConnection {
       const { modelBinding, ...launch } = await resolveCodexLaunch(this.config, cwd, signal, 'chat', this.sessionId)
       this.modelBinding = modelBinding
       signal.throwIfAborted()
-      const browser = await acquireLocalAgentBrowserLease({
+      await this.capabilityHost.acquireGateway({
         sessionId: this.sessionId,
         agentId: this.agentId,
-        config: this.config,
         headless: this.headless,
         signal,
-        permissionMode: () => selectedPermissionMode(this.localSessionInfo.mode)
+        permissionMode: () => selectedPermissionMode(this.localSessionInfo.mode),
+        selectedKnowledgeBaseIds: this.options.knowledgeBaseIds,
+        isBrowserAllowed: () => !this.headless && isHostBrowserControlAllowed(this.config),
+        isBrowserReadOnly: () =>
+          isHostBrowserControlReadOnly(this.config, selectedPermissionMode(this.localSessionInfo.mode)),
+        attachedSkills: this.options.attachedSkills,
+        includeSkillBridge: Boolean(this.options.useSkillBridge)
       })
-      if (signal.aborted) {
-        await browser?.dispose()
-        signal.throwIfAborted()
-      }
-      this.browser = browser
+      const developerInstructions =
+        typeof this.options.systemPrompt === 'string' ? this.options.systemPrompt : this.options.systemPrompt?.text
       this.session = await this.launch(
         launch,
         {
           restore: typeof restore === 'string' ? { threadId: restore, kind: 'required' } : restore,
           model: modelBinding?.model ?? this.config.nativeModel,
           ...(modelBinding && { modelProvider: CODEX_PROVIDER }),
+          ...(developerInstructions?.trim() && { developerInstructions }),
           headless: this.headless,
           signal,
           // A task run ends with a schema-checked result instead of free text.
@@ -1017,7 +1044,10 @@ export class CodexSessionHost extends LocalConnection {
     return {
       steer: {
         whenIdle: 'reject',
-        submit: ({ inputId, ...input }) => session.steer(inputId, () => localContent(input, session.info.images))
+        submit: async ({ inputId, ...input }) => {
+          const expanded = await this.capabilityHost.expandPrompt(input.message)
+          return session.steer(inputId, () => localContent({ ...input, message: expanded }, session.info.images))
+        }
       }
     }
   }
@@ -1048,7 +1078,8 @@ export class CodexSessionHost extends LocalConnection {
   }
   async send(input: AgentRuntimeUserInput) {
     const session = this.connected
-    const content = await localContent(input, session.info.images)
+    const expanded = await this.capabilityHost.expandPrompt(input.message)
+    const content = await localContent({ ...input, message: expanded }, session.info.images)
     this.clearSubagentState()
     this.codexTools.clear()
     this.begin(input)
@@ -1088,8 +1119,7 @@ export class CodexSessionHost extends LocalConnection {
   protected override dispose() {
     this.clearSubagentState(true)
     this.codexTools.clear()
-    void this.browser?.dispose().catch(() => {})
-    this.browser = undefined
+    void this.capabilityHost.dispose().catch(() => {})
     void this.modelBinding?.dispose().catch(() => {})
     this.modelBinding = undefined
     super.dispose()

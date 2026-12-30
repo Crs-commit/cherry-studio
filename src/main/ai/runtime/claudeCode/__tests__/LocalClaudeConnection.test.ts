@@ -26,8 +26,6 @@ import { toolApprovalRegistry } from '@main/ai/toolApproval/ToolApprovalRegistry
 import type { LocalAgentConfiguration } from '@shared/ai/localAgent'
 
 import { resolveLocalLaunch } from '../../../agentSession/localContext'
-import { acquireLocalAgentBrowserLease } from '../../../mcp/localAgentBrowserBridge'
-import type * as BrowserBridgeModule from '../../../mcp/localAgentBrowserBridge'
 import { localLaunch } from '../../__tests__/fixtures/localLaunch'
 import type { AgentRuntimeEvent } from '../../types'
 import { LocalClaudeConnection } from '../LocalClaudeConnection'
@@ -42,11 +40,6 @@ vi.mock('@cherrystudio/agent-runtime-claude-code', async (load) => ({
 vi.mock('../localClaudeLaunch', async (load) => ({
   ...(await load<typeof ClaudeLaunchModule>()),
   resolveClaudeLaunch: vi.fn()
-}))
-
-vi.mock('../../../mcp/localAgentBrowserBridge', async (load) => ({
-  ...(await load<typeof BrowserBridgeModule>()),
-  acquireLocalAgentBrowserLease: vi.fn()
 }))
 
 const db = setupTestDatabase()
@@ -127,7 +120,6 @@ async function startLocalClaude(
         }
       : {})
   })
-  vi.mocked(acquireLocalAgentBrowserLease).mockResolvedValue(undefined)
   MockApplicationUtils.setService('ClaudeCodeProcessManager', { spawn: vi.fn() })
 
   let observationSink: ClaudeObservationSink | undefined
@@ -517,7 +509,6 @@ describe('LocalClaudeConnection', () => {
       args: ['--verbose'],
       env: {}
     })
-    vi.mocked(acquireLocalAgentBrowserLease).mockResolvedValue(undefined)
     MockApplicationUtils.setService('ClaudeCodeProcessManager', { spawn: vi.fn() })
 
     const createdModels: Array<string | undefined> = []

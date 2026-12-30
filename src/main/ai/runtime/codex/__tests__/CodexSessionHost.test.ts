@@ -52,11 +52,6 @@ vi.mock('../codexLaunch', () => ({
 const isRunSession = vi.hoisted(() => vi.fn(() => false))
 vi.mock('@data/services/AgentTaskRunService', () => ({ agentTaskRunService: { isRunSession } }))
 
-vi.mock('../../../mcp/localAgentBrowserBridge', () => ({
-  LOCAL_AGENT_AUTOMATION_SERVER_NAME: 'cherry-automation',
-  acquireLocalAgentBrowserLease: async () => undefined
-}))
-
 const DEFAULT_APPROVAL_OPTIONS: ToolApprovalOption[] = [
   { optionId: 'accept', name: 'Allow', decision: 'accept', label: 'allow' },
   { optionId: 'decline', name: 'Deny', decision: 'decline', label: 'deny' }

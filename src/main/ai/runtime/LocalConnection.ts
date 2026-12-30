@@ -11,6 +11,7 @@ import { agentProviderService } from '@data/services/AgentProviderService'
 import { agentSessionContextService } from '@data/services/AgentSessionContextService'
 import { agentSessionMessageService } from '@data/services/AgentSessionMessageService'
 import { agentSessionService } from '@data/services/AgentSessionService'
+import { loggerService } from '@logger'
 import { toolApprovalRegistry, type DispatchDecision } from '@main/ai/toolApproval/ToolApprovalRegistry'
 import type { AgentSessionSlashCommand } from '@shared/ai/agentSessionSlashCommands'
 import {
@@ -26,18 +27,24 @@ import { AsyncEventQueue } from '@shared/utils/async'
 
 import {
   bindLocalContext,
+  computeLocalAgentSignaturesForAgentId,
   localBindingMatches,
   localContext,
+  type LocalAgentProfileSignatures,
   type LocalLaunchTarget
 } from '../agentSession/localContext'
 import { bindNativeInput } from '../agentSession/nativeSubmission'
 import { contextRuntimeBackendKey } from '../agentSession/threadOwnership'
+import { resolveCustomLocalAgentSkills } from './localAgentSkillMount'
+import { LocalSessionCapabilityHost } from './LocalSessionCapabilityHost'
 import type {
   AgentRuntimeConnection,
   AgentRuntimeEvent,
   AgentRuntimeUserInput,
   AgentRuntimeReconcileResult
 } from './types'
+
+const localConnectionLogger = loggerService.withContext('LocalConnection')
 
 export type LocalSource = { ref: ItemRef; contextId: string; nextPart: number }
 
@@ -77,6 +84,8 @@ export abstract class LocalConnection implements AgentRuntimeConnection {
   protected closed = false
   private authFailed = false
   private readonly accountGeneration: number
+  protected readonly capabilityHost = new LocalSessionCapabilityHost()
+  private profileSignatures?: LocalAgentProfileSignatures
   private closing?: Promise<void>
   private completeTurn?: () => void
   private turnDone: Promise<void> = Promise.resolve()
@@ -96,10 +105,35 @@ export abstract class LocalConnection implements AgentRuntimeConnection {
     protected readonly agentId: string,
     protected readonly config: LocalAgentRuntime,
     protected target: LocalLaunchTarget,
-    protected readonly headless = false
+    protected readonly headless = false,
+    profileSignatures?: LocalAgentProfileSignatures
   ) {
     if (target.kind === 'resume') this.context = target.context
     this.accountGeneration = application.getExisting?.('LocalAgentAuthService')?.getAccountGeneration(config) ?? 0
+    this.profileSignatures = profileSignatures
+  }
+
+  protected setProfileSignatures(signatures: LocalAgentProfileSignatures): void {
+    this.profileSignatures = signatures
+  }
+
+  protected get injectedPromptHash(): string | undefined {
+    return this.context?.runtimeMeta?.injectedPromptHash
+  }
+
+  protected commitFallbackSystemPromptHash(nextHash: string | undefined): void {
+    if (nextHash === undefined || !this.context) return
+    try {
+      this.context = agentSessionContextService.setInjectedPromptHash(this.context.id, nextHash) ?? this.context
+      if (this.target.kind === 'resume') {
+        this.target = { ...this.target, context: this.context }
+      }
+    } catch (error) {
+      localConnectionLogger.warn('Failed to persist fallback system prompt hash', {
+        sessionId: this.sessionId,
+        error
+      })
+    }
   }
 
   abstract send(input: AgentRuntimeUserInput): Promise<void>
@@ -144,13 +178,40 @@ export abstract class LocalConnection implements AgentRuntimeConnection {
     }
   }
 
-  async reconcile({ headless = false }: { headless?: boolean } = {}): Promise<AgentRuntimeReconcileResult> {
+  async reconcile({
+    headless = false
+  }: { headless?: boolean; knowledgeBaseIds?: readonly string[] } = {}): Promise<AgentRuntimeReconcileResult> {
     if (headless !== this.headless) return 'rebuild'
     const current = agentProviderService.getBinding(this.agentId)
     if (!current?.enabled) return this.active ? 'rebuild' : 'invalid'
     if (this.closed || this.authFailed) return 'rebuild'
     const currentGeneration = application.getExisting?.('LocalAgentAuthService')?.getAccountGeneration(this.config) ?? 0
     if (currentGeneration !== this.accountGeneration) return 'rebuild'
+    if (this.profileSignatures) {
+      const latest = await computeLocalAgentSignaturesForAgentId(this.agentId)
+      if (latest.launchProfileSignature !== this.profileSignatures.launchProfileSignature) {
+        return 'rebuild'
+      }
+      const gatewayChanged = latest.gatewayCapabilitySignature !== this.profileSignatures.gatewayCapabilitySignature
+      const skillsChanged = latest.skillSignature !== this.profileSignatures.skillSignature
+      if (gatewayChanged || skillsChanged) {
+        // Rebuild when skills are first attached without a mounted SkillsProvider or prompt appendix.
+        if (skillsChanged && !this.capabilityHost.hasSkillBridge) {
+          return 'rebuild'
+        }
+        // D2: Hot-refresh via tools/list_changed when an active SSE subscriber exists; otherwise rebuild.
+        if (this.capabilityHost.hasGateway && this.capabilityHost.canHotReloadTools()) {
+          if (skillsChanged) {
+            const latestSkills = await resolveCustomLocalAgentSkills(this.agentId)
+            this.capabilityHost.refreshSkills(latestSkills)
+          }
+          await this.capabilityHost.notifyToolsChanged()
+          this.profileSignatures = latest
+        } else {
+          return 'rebuild'
+        }
+      }
+    }
     return localBindingMatches(
       this.target,
       current,
